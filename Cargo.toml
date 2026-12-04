@@ -3,7 +3,7 @@ name = "xmip-core-contract-fixed-width"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-contract-fixed-width"
+repository = "https://github.com/xmip-io/xmip-core-contract-fixed-width"
 description = "Fixed-width content contract: text records always, laid out by a bound COBOL copybook when a Location names one. A xmip-core-contract technology."
 publish.workspace = true
 

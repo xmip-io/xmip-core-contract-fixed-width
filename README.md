@@ -1,7 +1,7 @@
 # xmip-core-contract-fixed-width
 
 The fixed-width content contract, a technology of
-[xmip-core-contract](https://github.com/IlleNilsson/xmip-core-contract).
+[xmip-core-contract](https://github.com/xmip-io/xmip-core-contract).
 
 Two claims. **Well-formedness is a given**: the Stream is text.
 **Conformance is a given once the contract is named**: a Receive or Send
@@ -37,4 +37,4 @@ nothing the contract capability does not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
