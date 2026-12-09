@@ -36,6 +36,7 @@ use xcore::settings::Settings;
 
 /// The fixed-width contract, bare or bound to a layout.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct FixedWidth {
     descriptor: ContractDescriptor,
     layout: Option<Layout>,
@@ -47,7 +48,7 @@ impl FixedWidth {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("fixed-width"),
+            descriptor: descriptor("fixed-width".to_string()),
             layout: None,
         }
     }
@@ -58,9 +59,8 @@ impl FixedWidth {
     /// The copybook must be within the subset [`copybook`] documents.
     pub fn with_copybook(text: &str) -> Result<Self, ContractError> {
         let layout = Layout::parse(text)?;
-        let name = layout.record_name().to_string();
         Ok(Self {
-            descriptor: descriptor(&format!("fixed-width:{name}")),
+            descriptor: descriptor(format!("fixed-width:{}", layout.record_name())),
             layout: Some(layout),
         })
     }
@@ -80,9 +80,9 @@ impl Default for FixedWidth {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "text/plain".to_string(),
     }
@@ -115,8 +115,9 @@ impl Contract for FixedWidth {
             return Ok(ValidationResult::of(Vec::new()));
         };
         let mut issues = Vec::new();
+        let mut starts = Vec::with_capacity(layout.record_length() + 1);
         for (ordinal, record) in records(text, layout.record_length()).enumerate() {
-            check_record(layout, record, ordinal + 1, &mut issues);
+            check_record(layout, record, ordinal + 1, &mut starts, &mut issues);
         }
         Ok(ValidationResult::of(issues))
     }
@@ -128,47 +129,54 @@ fn records(text: &str, length: usize) -> Box<dyn Iterator<Item = &str> + '_> {
     if text.contains('\n') {
         Box::new(
             text.lines()
-                .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                .filter(|l| !l.is_empty()),
+                .map(|line| line.trim_suffix('\r'))
+                .filter(|line| !line.is_empty()),
         )
     } else {
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        let starts: Vec<usize> = chars
-            .iter()
-            .step_by(length.max(1))
-            .map(|(i, _)| *i)
-            .collect();
-        Box::new(starts.into_iter().map(move |start| {
-            let end = text[start..]
-                .char_indices()
-                .nth(length)
-                .map_or(text.len(), |(i, _)| start + i);
-            &text[start..end]
-        }))
+        Box::new(
+            text.char_indices()
+                .step_by(length.max(1))
+                .map(move |(start, _)| {
+                    let end = text[start..]
+                        .char_indices()
+                        .nth(length)
+                        .map_or(text.len(), |(i, _)| start + i);
+                    &text[start..end]
+                }),
+        )
     }
 }
 
+/// `record`, the `ordinal`th, held to `layout`: its length in characters,
+/// then each field, borrowed from the record by where its characters start
+/// (`starts`, the one buffer every record of a Stream fills in turn).
 #[cfg(feature = "default")]
-fn check_record(layout: &Layout, record: &str, ordinal: usize, out: &mut Vec<ValidationIssue>) {
-    let chars: Vec<char> = record.chars().collect();
+fn check_record(
+    layout: &Layout,
+    record: &str,
+    ordinal: usize,
+    starts: &mut Vec<usize>,
+    out: &mut Vec<ValidationIssue>,
+) {
+    starts.clear();
+    starts.extend(record.char_indices().map(|(at, _)| at));
+    let characters = starts.len();
+    starts.push(record.len());
     let at = format!("record {ordinal}");
-    if chars.len() != layout.record_length() {
+    if characters != layout.record_length() {
         let message = format!(
-            "is {} characters, the layout is {}",
-            chars.len(),
+            "is {characters} characters, the layout is {}",
             layout.record_length()
         );
-        out.push(ValidationIssue::at("length", &message, &at));
+        out.push(ValidationIssue::at("length", message, at));
         return;
     }
     for field in layout.fields() {
-        let value: String = chars[field.offset..field.offset + field.length]
-            .iter()
-            .collect();
-        if let Some(message) = departure(field, &value) {
+        let value = &record[starts[field.offset]..starts[field.offset + field.length]];
+        if let Some(message) = departure(field, value) {
             out.push(ValidationIssue::at(
                 "value",
-                &message,
+                message,
                 format!("{at} / {}", field.name),
             ));
         }
@@ -205,6 +213,7 @@ fn departure(field: &Field, value: &str) -> Option<String> {
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else is the path of a copybook file.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct FixedWidthFactory;
 
 #[cfg(feature = "default")]
@@ -250,12 +259,12 @@ mod tests {
         assert!(
             FixedWidth::new()
                 .validate(&stream("anything"))
-                .expect("validates")
+                .expect("a Stream in memory should be judged")
                 .valid
         );
         let broken = FixedWidth::new()
             .validate(&stream_bytes(&[0xff]))
-            .expect("validates");
+            .expect("a Stream in memory should be judged");
         assert_eq!(broken.issues[0].code, "malformed");
     }
 
@@ -265,22 +274,26 @@ mod tests {
 
     #[test]
     fn bound_contract_holds_conforming_records() {
-        let bound = FixedWidth::with_copybook(ORDER).expect("copybook");
+        let bound = FixedWidth::with_copybook(ORDER).expect("the order copybook should bind");
         assert_eq!(bound.descriptor().id.0, "fixed-width:ORDER-RECORD");
         // ORDER-ID CUSTOMER   LC SKU QTY SKU QTY TOTAL — a blank second line is
         // an unused occurrence, which every mainframe file has.
         let text =
             "A00001ACME      02X001+02X0020100001500\nA00002BOLT      01X003-01       0000099\n";
-        let held = bound.validate(&stream(text)).expect("validates");
+        let held = bound
+            .validate(&stream(text))
+            .expect("a Stream in memory should be judged");
         assert!(held.valid, "issues: {:?}", held.issues);
     }
 
     #[test]
     fn bound_contract_names_the_record_and_field_that_departs() {
-        let bound = FixedWidth::with_copybook(ORDER).expect("copybook");
+        let bound = FixedWidth::with_copybook(ORDER).expect("the order copybook should bind");
         let text = "A00001ACME      02X001+02X0020100001500\nshort\n\
                     A00003ACME      xxX001  1X00201000015AB\n";
-        let held = bound.validate(&stream(text)).expect("validates");
+        let held = bound
+            .validate(&stream(text))
+            .expect("a Stream in memory should be judged");
         let seen: Vec<(&str, &str)> = held
             .issues
             .iter()
@@ -300,12 +313,19 @@ mod tests {
 
     #[test]
     fn records_without_line_breaks_are_sliced_to_the_layout() {
-        let bound = FixedWidth::with_copybook(ORDER).expect("copybook");
+        let bound = FixedWidth::with_copybook(ORDER).expect("the order copybook should bind");
         let one = "A00001ACME      02X001+02X0020100001500";
         let text = format!("{one}{one}");
-        assert!(bound.validate(&stream(&text)).expect("validates").valid);
+        assert!(
+            bound
+                .validate(&stream(&text))
+                .expect("a Stream in memory should be judged")
+                .valid
+        );
         let short = format!("{one}A0");
-        let held = bound.validate(&stream(&short)).expect("validates");
+        let held = bound
+            .validate(&stream(&short))
+            .expect("a Stream in memory should be judged");
         assert_eq!(held.issues[0].path.as_deref(), Some("record 2"));
     }
 
@@ -313,20 +333,21 @@ mod tests {
     fn the_factory_loads_bare_and_bound() {
         let factory = FixedWidthFactory;
         assert_eq!(factory.technology(), "fixed-width");
-        assert_eq!(
-            factory.load("").expect("bare").descriptor().id.0,
-            "fixed-width"
-        );
+        let bare = factory
+            .load("")
+            .expect("an empty reference should load the bare contract");
+        assert_eq!(bare.descriptor().id.0, "fixed-width");
         let dir = file::temporary::Folder::new("fixed-width");
         let file = dir.join("order.cpy");
-        std::fs::write(&file, ORDER).expect("write copybook");
+        std::fs::write(&file, ORDER).expect("the copybook should be written to the test's folder");
         let bound = factory
-            .load(file.to_str().expect("utf-8 path"))
-            .expect("bound");
+            .load(file.to_str().expect("the test's folder should be UTF-8"))
+            .expect("the copybook file should bind");
         assert_eq!(bound.descriptor().id.0, "fixed-width:ORDER-RECORD");
+        let missing = dir.join("missing.cpy");
         assert!(
             factory
-                .load(dir.join("missing.cpy").to_str().expect("path"))
+                .load(missing.to_str().expect("the test's folder should be UTF-8"))
                 .is_err()
         );
     }
@@ -343,7 +364,7 @@ mod tests {
                 &[given("reference", "/no/such/order.cpy")],
             )
             .err()
-            .expect("an unread file is refused");
+            .expect("a file that cannot be read should be refused");
         assert!(
             unread.message.contains("/no/such/order.cpy"),
             "{}",
@@ -352,7 +373,7 @@ mod tests {
         let refused = FixedWidthFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

@@ -30,6 +30,7 @@ pub struct Field {
 }
 
 /// A record layout read from a copybook.
+#[derive(Debug)]
 pub struct Layout {
     record_name: String,
     record_length: usize,
@@ -162,16 +163,16 @@ fn measure(picture: &str) -> Result<(usize, bool, bool), ContractError> {
     let mut length = 0;
     let mut numeric = true;
     let mut signed = false;
-    let mut chars = picture.chars().peekable();
+    let mut chars = picture.chars();
     while let Some(symbol) = chars.next() {
         let mut repeat = 1;
-        if chars.peek() == Some(&'(') {
-            chars.next();
-            let digits: String = chars.by_ref().take_while(|c| *c != ')').collect();
+        if let Some(counted) = chars.as_str().strip_prefix('(') {
+            let (digits, after) = counted.split_once(')').unwrap_or((counted, ""));
             repeat = digits
                 .trim()
                 .parse()
                 .map_err(|_| refuse(format!("picture {picture:?} has a bad repeat")))?;
+            chars = after.chars();
         }
         match symbol.to_ascii_uppercase() {
             'X' | 'A' => {
@@ -210,12 +211,14 @@ fn items(text: &str) -> Result<Vec<Item>, ContractError> {
 /// column; free-format does not. A line whose first six characters are digits
 /// or spaces followed by a space or `*` is fixed-format.
 fn sequence_stripped(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let fixed = bytes.len() > 6
-        && bytes[..6].iter().all(|b| b.is_ascii_digit() || *b == b' ')
-        && matches!(bytes[6], b' ' | b'*' | b'-')
-        && bytes[..6].iter().any(u8::is_ascii_digit);
-    if fixed { &line[6..] } else { line }
+    let Some((area, rest)) = line.as_bytes().split_first_chunk::<6>() else {
+        return line;
+    };
+    let fixed = area.iter().all(|b| b.is_ascii_digit() || *b == b' ')
+        && matches!(rest.first(), Some(b' ' | b'*' | b'-'))
+        && area.iter().any(u8::is_ascii_digit);
+    // The area is ASCII, so the source starts on a character after it.
+    if fixed { &line[area.len()..] } else { line }
 }
 
 fn item(statement: &str) -> Result<Option<Item>, ContractError> {
@@ -263,10 +266,11 @@ fn item(statement: &str) -> Result<Option<Item>, ContractError> {
             }
             "DEPENDING" => return Err(refuse("OCCURS DEPENDING ON is not supported")),
             "REDEFINES" => {
-                item.redefines = clause
-                    .next()
-                    .ok_or_else(|| refuse("REDEFINES without a name"))?
-                    .into();
+                item.redefines = Some(
+                    clause
+                        .next()
+                        .ok_or_else(|| refuse("REDEFINES without a name"))?,
+                );
             }
             "COMP" | "COMP-1" | "COMP-2" | "COMP-3" | "COMP-4" | "COMP-5" | "COMPUTATIONAL"
             | "COMPUTATIONAL-3" | "BINARY" | "PACKED-DECIMAL" | "POINTER" | "INDEX" => {
@@ -295,10 +299,22 @@ mod tests {
 
     #[test]
     fn a_picture_measures_its_storage() {
-        assert_eq!(measure("X(10)").expect("ok"), (10, false, false));
-        assert_eq!(measure("S9(5)V99").expect("ok"), (7, true, true));
-        assert_eq!(measure("999").expect("ok"), (3, true, false));
-        assert_eq!(measure("ZZ9.99").expect("ok"), (6, true, false));
+        assert_eq!(
+            measure("X(10)").expect("the picture should measure"),
+            (10, false, false)
+        );
+        assert_eq!(
+            measure("S9(5)V99").expect("the picture should measure"),
+            (7, true, true)
+        );
+        assert_eq!(
+            measure("999").expect("the picture should measure"),
+            (3, true, false)
+        );
+        assert_eq!(
+            measure("ZZ9.99").expect("the picture should measure"),
+            (6, true, false)
+        );
         assert!(measure("Q(3)").is_err());
     }
 
@@ -314,7 +330,7 @@ mod tests {
 000700       10 AMT    PIC 9(3).
 000800    05 FILLER    PIC X(2).
         ";
-        let layout = Layout::parse(text).expect("parses");
+        let layout = Layout::parse(text).expect("the copybook should parse");
         assert_eq!(layout.record_name(), "REC");
         assert_eq!(layout.record_length(), 1 + 8 + 15 + 2);
         let names: Vec<(&str, usize)> = layout
@@ -340,16 +356,15 @@ mod tests {
 
     #[test]
     fn binary_usage_is_refused_by_name() {
-        let error = Layout::parse("01 R. 05 N PIC S9(4) COMP-3.")
-            .err()
-            .expect("refused");
+        let error =
+            Layout::parse("01 R. 05 N PIC S9(4) COMP-3.").expect_err("COMP-3 should be refused");
         assert!(error.message.contains("COMP-3"), "{}", error.message);
     }
 
     #[test]
     fn comments_and_condition_names_are_skipped() {
         let text = "      * a comment\n 01 R.\n   05 F PIC X.\n   88 F-YES VALUE 'Y'.\n";
-        let layout = Layout::parse(text).expect("parses");
+        let layout = Layout::parse(text).expect("the copybook should parse");
         assert_eq!(layout.fields().len(), 1);
     }
 }
