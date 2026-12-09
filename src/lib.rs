@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+// A Party's bytes, and the copybook that comes with them, are read here:
+// every offset, length and index is checked and refused when it does not
+// fit, never wrapped or a panic; the tests' own made-up bytes are left to
+// them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The fixed-width content contract — a technology of `xmip-core-contract`.
 //!
@@ -115,9 +123,11 @@ impl Contract for FixedWidth {
             return Ok(ValidationResult::of(Vec::new()));
         };
         let mut issues = Vec::new();
-        let mut starts = Vec::with_capacity(layout.record_length() + 1);
-        for (ordinal, record) in records(text, layout.record_length()).enumerate() {
-            check_record(layout, record, ordinal + 1, &mut starts, &mut issues);
+        // No record holds more characters than the text has bytes, whatever
+        // length the copybook declares.
+        let mut starts = Vec::with_capacity(layout.record_length().min(text.len()));
+        for (record, ordinal) in records(text, layout.record_length()).zip(1..) {
+            check_record(layout, record, ordinal, &mut starts, &mut issues);
         }
         Ok(ValidationResult::of(issues))
     }
@@ -133,17 +143,25 @@ fn records(text: &str, length: usize) -> Box<dyn Iterator<Item = &str> + '_> {
                 .filter(|line| !line.is_empty()),
         )
     } else {
-        Box::new(
-            text.char_indices()
-                .step_by(length.max(1))
-                .map(move |(start, _)| {
-                    let end = text[start..]
-                        .char_indices()
-                        .nth(length)
-                        .map_or(text.len(), |(i, _)| start + i);
-                    &text[start..end]
-                }),
-        )
+        // `length` characters from every `length`th, the last what remains;
+        // a layout of no characters cuts an empty record at each one.
+        let step = length.max(1);
+        let mut rest = text;
+        Box::new(std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let cut = |characters: usize| {
+                rest.char_indices()
+                    .nth(characters)
+                    .map_or(rest.len(), |(at, _)| at)
+            };
+            let end = cut(length);
+            let next = if step == length { end } else { cut(step) };
+            let record = rest.get(..end)?;
+            rest = rest.get(next..)?;
+            Some(record)
+        }))
     }
 }
 
@@ -161,7 +179,6 @@ fn check_record(
     starts.clear();
     starts.extend(record.char_indices().map(|(at, _)| at));
     let characters = starts.len();
-    starts.push(record.len());
     let at = format!("record {ordinal}");
     if characters != layout.record_length() {
         let message = format!(
@@ -171,9 +188,26 @@ fn check_record(
         out.push(ValidationIssue::at("length", message, at));
         return;
     }
+    // The byte character `n` starts at; one past the last is the record's end.
+    let byte = |n: usize| {
+        if n == characters {
+            Some(record.len())
+        } else {
+            starts.get(n).copied()
+        }
+    };
     for field in layout.fields() {
-        let value = &record[starts[field.offset]..starts[field.offset + field.length]];
-        if let Some(message) = departure(field, value) {
+        let value = field
+            .offset
+            .checked_add(field.length)
+            .and_then(|end| record.get(byte(field.offset)?..byte(end)?));
+        let departed = match value {
+            Some(value) => departure(field, value),
+            // The copybook lays every field inside the record length, which
+            // this record has; a field past it is reported, never sliced.
+            None => Some(format!("lies past the record's {characters} characters")),
+        };
+        if let Some(message) = departed {
             out.push(ValidationIssue::at(
                 "value",
                 message,
@@ -197,7 +231,8 @@ fn departure(field: &Field, value: &str) -> Option<String> {
     let digits = trimmed
         .trim_start_matches(['+', '-'])
         .trim_end_matches(['+', '-']);
-    let signs = trimmed.len() - digits.len();
+    // The signs trimmed off its two ends: `digits` lies within `trimmed`.
+    let signs = trimmed.len().abs_diff(digits.len());
     if signs > 1 || (signs == 1 && !field.signed) {
         return Some(format!("{trimmed:?} carries a sign the picture does not"));
     }

@@ -90,10 +90,13 @@ fn place(
     prefix: &str,
     out: &mut Vec<Field>,
 ) -> Result<(usize, usize), ContractError> {
+    let record = items.first().map(|first| first.level);
     let mut offset = start;
     let mut placed: Vec<(String, usize, usize)> = Vec::new(); // name, offset, length
-    while index < items.len() && items[index].level == level {
-        let item = &items[index];
+    while let Some(item) = items.get(index).filter(|item| item.level == level) {
+        // A picture or an OCCURS whose layout runs past what this machine
+        // counts is refused, never wrapped.
+        let large = || refuse(format!("{} lies past the offsets a record has", item.name));
         let name = if prefix.is_empty() {
             item.name.clone()
         } else {
@@ -107,18 +110,20 @@ fn place(
                 .ok_or_else(|| refuse(format!("{} REDEFINES unknown {target}", item.name)))?,
             None => offset,
         };
+        let following = index.checked_add(1).ok_or_else(large)?;
         let mut one = 0;
-        let mut next = index + 1;
+        let mut next = following;
+        // Each occurrence starts where the one before it ended.
+        let mut at = origin;
         for occurrence in 1..=item.occurs {
             let occurrence_name = if item.occurs > 1 {
                 format!("{name}({occurrence})")
             } else {
                 name.clone()
             };
-            let at = origin + one * (occurrence - 1);
             // The record itself does not prefix its fields: an operator reads
             // `CUSTOMER`, not `ORDER-RECORD.CUSTOMER`.
-            let child_prefix = if prefix.is_empty() && item.level == items[0].level {
+            let child_prefix = if prefix.is_empty() && Some(item.level) == record {
                 String::new()
             } else {
                 occurrence_name.clone()
@@ -134,33 +139,39 @@ fn place(
                         signed,
                     });
                 }
-                (at + length, index + 1)
+                (at.checked_add(length).ok_or_else(large)?, following)
             } else {
-                let child_level = items.get(index + 1).map(|i| i.level);
+                let child_level = items.get(following).map(|i| i.level);
                 if let Some(child) = child_level.filter(|child| *child > level) {
-                    place(items, index + 1, child, at, &child_prefix, out)?
+                    place(items, following, child, at, &child_prefix, out)?
                 } else {
-                    (at, index + 1)
+                    (at, following)
                 }
             };
-            one = end - at;
+            one = end.checked_sub(at).ok_or_else(large)?;
+            at = end;
             next = after;
         }
-        let length = one * item.occurs;
+        let length = one.checked_mul(item.occurs).ok_or_else(large)?;
+        let end = origin.checked_add(length).ok_or_else(large)?;
         placed.push((name, origin, length));
-        if item.redefines.is_none() {
-            offset = origin + length;
+        offset = if item.redefines.is_none() {
+            end
         } else {
-            offset = offset.max(origin + length);
-        }
+            offset.max(end)
+        };
         index = next;
     }
     Ok((offset, index))
 }
 
 /// A picture's storage length, and whether it is numeric and signed.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a ParseIntError says the repeat is no count in range, which the refusal says"
+)]
 fn measure(picture: &str) -> Result<(usize, bool, bool), ContractError> {
-    let mut length = 0;
+    let mut length: usize = 0;
     let mut numeric = true;
     let mut signed = false;
     let mut chars = picture.chars();
@@ -174,16 +185,22 @@ fn measure(picture: &str) -> Result<(usize, bool, bool), ContractError> {
                 .map_err(|_| refuse(format!("picture {picture:?} has a bad repeat")))?;
             chars = after.chars();
         }
-        match symbol.to_ascii_uppercase() {
+        let stored = match symbol.to_ascii_uppercase() {
             'X' | 'A' => {
                 numeric = false;
-                length += repeat;
+                repeat
             }
-            '9' | 'Z' | '*' | '.' | ',' | '-' | '+' | 'B' | '0' | '/' => length += repeat,
-            'S' => signed = true,
-            'V' | 'P' => {}
+            '9' | 'Z' | '*' | '.' | ',' | '-' | '+' | 'B' | '0' | '/' => repeat,
+            'S' => {
+                signed = true;
+                0
+            }
+            'V' | 'P' => 0,
             other => return Err(refuse(format!("picture symbol {other:?} is not supported"))),
-        }
+        };
+        length = length
+            .checked_add(stored)
+            .ok_or_else(|| refuse(format!("picture {picture:?} is longer than a record")))?;
     }
     Ok((length, numeric, signed))
 }
@@ -218,9 +235,16 @@ fn sequence_stripped(line: &str) -> &str {
         && matches!(rest.first(), Some(b' ' | b'*' | b'-'))
         && area.iter().any(u8::is_ascii_digit);
     // The area is ASCII, so the source starts on a character after it.
-    if fixed { &line[area.len()..] } else { line }
+    match line.get(area.len()..) {
+        Some(source) if fixed => source,
+        _ => line,
+    }
 }
 
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a ParseIntError says the word is no number in range, which the refusal says"
+)]
 fn item(statement: &str) -> Result<Option<Item>, ContractError> {
     let words: Vec<&str> = statement.split_whitespace().collect();
     let [level, name, rest @ ..] = words.as_slice() else {
