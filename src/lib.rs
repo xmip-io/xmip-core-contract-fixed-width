@@ -92,7 +92,7 @@ fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
         id: ContractId(id),
         version: "1".to_string(),
-        representation: "text/plain".to_string(),
+        representation: codec::mime::PLAIN_TEXT.to_string(),
     }
 }
 
