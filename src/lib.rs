@@ -38,7 +38,7 @@ use contract::{
 #[cfg(feature = "default")]
 use copybook::{Field, Layout};
 #[cfg(feature = "default")]
-use stream::XmipStream;
+use stream::BaseStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -102,13 +102,13 @@ impl Contract for FixedWidth {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &BaseStream) -> Result<bool, ContractError> {
         // Text is the claim; a layout narrows nothing here, so a wrong-length
         // file is reported by validate rather than silently unclaimed.
         Ok(contract::text(stream)?.is_ok())
     }
 
-    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &BaseStream) -> Result<ValidationResult, ContractError> {
         let text = match contract::text(stream)? {
             Ok(text) => text,
             Err(error) => {
@@ -276,6 +276,7 @@ impl ContractFactory for FixedWidthFactory {
 mod tests {
     use super::*;
     use contract::fixture::stream;
+    use stream::XmipStream;
     use xcore::XmipStreamId;
 
     const ORDER: &str = "
